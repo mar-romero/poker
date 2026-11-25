@@ -102,6 +102,162 @@ DEFERRED (explicitly out of scope for this task, with rationale):
   80-120bb") is downstream of these definitions and belongs to the DSL
   task.
 
+## Implemented postflop catalog (task POKER-STATS-POSTFLOP-001; additive)
+
+Implemented in `src/poker/stats/catalog/postflop.py`, sibling of
+`preflop.py` inside the `poker.stats.catalog` NAMESPACE package (no
+`__init__.py`), evaluated purely over `StateEngine.replay` artifacts
+(two-replay composition with the frozen `poker.stats.evaluate_hand`; no IO,
+deterministic). The 26 new definitions live under the independent constant
+`POSTFLOP_DEFINITIONS_VERSION = '1.0.0'`; the frozen six-definition registry
+(`DEFINITIONS_VERSION = '1.0.0'`) and the preflop 17
+(`PREFLOP_DEFINITIONS_VERSION = '1.0.0'`) are reused BY IDENTITY, never
+re-declared. Combined registry: 49 stat ids in fixed order (6 pinned + 17
+preflop + 26 postflop); `evaluate_postflop_hand` emits the pinned six FIRST,
+then per-decision-point postflop matches, then the hand-level showdown
+matches.
+
+Implemented stat IDs (opportunity predicate → success):
+
+- `donk_bet`: flop BET, flop rc == 0, actor ≠ preflop final aggressor (the
+  aggressor must exist and be active; limped pots have no donk) → BET.
+- `fold_to_donk` / `call_to_donk` / `raise_to_donk`: flop rc == 1, the flop
+  bettor exists and is NOT the preflop final aggressor, actor IS the
+  preflop final aggressor → FOLD / CALL / RAISE.
+- `flop_stab`: flop BET, rc == 0, cc == 0, ≥ 1 prior flop action with ALL
+  prior flop actions CHECKs (checked to); the first flop action of the
+  street is never a stab opportunity; a checked-to c-bet is also a stab →
+  BET.
+- `flop_check_raise`: flop rc == 1, actor checked earlier this street and
+  is not the street bettor (a raise without a prior check matches nothing)
+  → RAISE.
+- `call_to_cbet` / `raise_to_cbet`: flop rc == 1, the flop bettor IS the
+  preflop final aggressor, actor ≠ bettor (the frozen `fold_to_cbet` stays
+  the FOLD twin) → CALL / RAISE.
+- `delayed_cbet`: turn BET, turn rc == 0, the flop ended checked through
+  (no BET/RAISE anywhere on the flop prefix), actor = preflop final
+  aggressor → BET.
+- `turn_probe`: same line, actor ≠ preflop final aggressor (aggressor must
+  exist; limped pots have no probe) → BET.
+- `turn_barrel`: turn BET, turn rc == 0, actor = the flop's last aggressor
+  (`same_street_last_aggressor` over the FULL prefix) → BET.
+- `fold_to_turn_barrel` / `call_to_turn_barrel` / `raise_to_turn_barrel`:
+  turn rc == 1, the turn bettor IS the flop's last aggressor, actor ≠
+  bettor (bets by non-flop-aggressors match nothing) → FOLD / CALL / RAISE.
+- `river_triple_barrel`: river BET, river rc == 0, actor = the last
+  aggressor on BOTH flop and turn (a flop aggressor who missed the turn
+  bet matches nothing) → BET.
+- `fold_to_river_bet` / `call_to_river_bet` / `raise_to_river_bet`: river
+  rc == 1, actor ≠ street bettor (unkeyed to the earlier-street line) →
+  FOLD / CALL / RAISE.
+- `bet_freq` / `raise_freq` / `call_freq` / `fold_freq`: EVERY
+  non-D3-excluded postflop decision on FLOP/TURN/RIVER is an opportunity
+  for all four (checks/folds are failed opportunities); success = the
+  decided action kind is BET / RAISE / CALL / FOLD; the `street` dimension
+  distinguishes the streets.
+- `saw_flop` / `wtsd` / `wwsf` / `wsd`: HAND-LEVEL measures below.
+
+Street-specific semantics: evaluation is PER DECISION POINT (D5 grain: one
+decision point may carry matches for several stats, never two of the same
+stat_id); the D3 exclusion rule applies to every decision-point
+opportunity; a postflop BET counts as the street's first raise-level
+action (rc accounting); re-opened decisions are distinct decision points.
+
+HAND_LEVEL_ANCHOR (showdown family): these are NOT decision-point
+statistics. One `OpportunityMatch` per eligible player; `action_index` is
+the index of the hand's LAST non-POST action and `street` is that action's
+street (the last street with a decision — for truncated or all-in preflop
+hands this is PREFLOP); `heads_up` = dealt-in count == 2. Asserted by
+tests.
+
+IP/OOP dimension (`in_position`): the postflop acting order is the seated
+clockwise order from the button EXCLUDING the button, button LAST
+(`clockwise[1:] + [clockwise[0]]` from `build_positions`' clockwise list).
+The actor is in position versus a unique reference opponent iff its seat
+index in that order is greater. Heads-up degenerate: order `[BB, BTN]`, so
+the BTN(=SB) is IP postflop and BB is OOP. Reference opponents: response
+stats (donk/barrel/river-bet/cbet responses, flop_check_raise) → the
+street bettor; `donk_bet`, `delayed_cbet`, `turn_probe` → the preflop
+final aggressor; `turn_barrel` → the flop's last aggressor;
+`river_triple_barrel` → the flop+turn aggressor; none for `flop_stab`,
+the frequency family and the hand-level family (value 'NA'). When the
+pinned reference identity IS the actor himself (`delayed_cbet`,
+`turn_barrel`, `river_triple_barrel` re-aggression) there is no DISTINCT
+reference opponent and `in_position` is 'NA' (recorded not silent).
+Preflop IP/OOP stays deferred as recorded in the preflop section.
+
+`pot_type` dimension: frozen `build_pot_type` over the hand's preflop
+voluntary kinds (all PREFLOP actions excluding POST); values in the closed
+`POT_TYPES` vocabulary; `'3bet+'` is the AGGREGATION LABEL covering 4bet+
+pots (finer split deferred).
+
+`sizing` dimension: frozen `build_sizing_bucket` exactly per the
+`poker.features.materialize` precedent: `pot_before = int(snapshot.pot)`;
+street-scoped `in_front` from `normalize_contributions` over the
+same-street prefix; delta via `poker.engine.rules.amount_delta` (impossible
+TOTAL_TO histories fail closed); `remaining` from the snapshot's
+`effective_stack`. Attempt stats carry the actor's own decided-action
+bucket; response stats carry the FACED street bet's bucket (the bettor's
+action located in the prefix, computed with the bettor's in_front /
+remaining / pot-before from the same prefix rules); FOLD/CHECK share the
+amountless 'check' bucket.
+
+Showdown inclusion rules (exact):
+
+- `saw_flop`: opportunity = every dealt-in player (seated with a name at
+  hand start); success = no FOLD on Street.PREFLOP. Whether the flop was
+  actually dealt is not observable in pure replay (no board data), so the
+  mechanical no-preflop-fold rule is the fail-closed observable
+  approximation: preflop all-in runouts COUNT for the non-folder
+  (recorded not silent).
+- `wtsd`: opportunity = saw-flop players; success = the player never
+  FOLDed in the whole hand AND at hand end ≥ 2 players never folded.
+  River-fold-ending hands are excluded: the folder AND the remaining
+  player carry failed opportunities, never successes. All-in runouts count.
+- `wwsf` / `wsd`: opportunities/successes require outcome data
+  (`outcome_available`), which is ALWAYS False in pure replay (the
+  engine's `StateResult` carries no winners, no showdown participants and
+  no amount-won; the HAND_HISTORY_CONTRACT forbids synthesis) → ZERO
+  matches, fail-closed no-sample (`raw_rate` None, never 0%). Future 'won'
+  inclusion rules (documented in the definitions): a saw-flop player
+  counts as won when wired outcome data records a positive amount won for
+  that player in this hand (uncalled-return-only wins included; split pots
+  count once per winning player); `wsd` additionally requires the
+  went-to-showdown eligibility. Wiring outcome data requires a NEW DATA
+  CONTRACT and a `POSTFLOP_DEFINITIONS_VERSION` bump.
+
+Aggression factor (AF, NON-StatRate measure): `AggressionFactor` (frozen)
+per player with pure BET/RAISE/CALL tallies over FLOP+TURN+RIVER in
+ascending seat order, exposed via `aggression_factors` and carried on
+`PostflopEvaluation.aggression_factors`. `af = (bets + raises) / calls`;
+`calls == 0` → `af = None` (divide-by-zero fail-closed even when
+aggression > 0); no postflop actions → `af = None` (no-sample).
+
+DEFERRED (explicitly out of scope for this task, with rationale):
+
+- Finer flop sizing buckets (≤25% / 25-40% / 40-60% / 60-90%) and raw
+  bet-size fractions: the closed `SIZING_BUCKETS` vocabulary would need a
+  new FEATURES-governed vocabulary plus raw-fraction retention.
+- Board-class conditioning (texture/carbon/card classes): the engine's
+  board scope is out of engine scope by design.
+- Turn/river card-class barrel conditioning (blank/overcard/flush-
+  completing, etc.): requires board data.
+- River overbet / block-bet / check-raise / donk subfamilies and
+  fold-to-stab: additional closed definitions; adding them requires a new
+  definition version.
+- bb/100 and positional bb/100: no amount-won/stakes data in replay.
+- All-in adjusted EV: never fabricated without equity/state data.
+- Posterior/Bayes estimates and credible intervals: display layer over
+  aggregated counts, not a per-hand evaluation concern.
+- DSL aggregation: generated-stat composition, downstream of these
+  definitions.
+
+Version constants: `DEFINITIONS_VERSION = '1.0.0'` (frozen six),
+`PREFLOP_DEFINITIONS_VERSION = '1.0.0'` (preflop 17) and
+`POSTFLOP_DEFINITIONS_VERSION = '1.0.0'` (postflop 26) are independent;
+any semantics change creates a NEW version constant and never silently
+merges historical aggregates.
+
 ## Flop base measures
 - c-bet, c-bet IP/OOP, in SRP/3BP/4BP and multiway
 - c-bet by sizing (<=25%, 25-40%, 40-60%, 60-90%, pot, overbet; retain raw size)
